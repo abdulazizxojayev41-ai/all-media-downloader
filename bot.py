@@ -112,13 +112,20 @@ async def handle_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if os.path.exists(file_path):
         os.remove(file_path)
 
-def main():
-    Thread(target=run_flask, daemon=True).start()
+async def start_bot():
     application = Application.builder().token(TOKEN).build()
     application.add_handler(CommandHandler("start", start))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_link))
     application.add_handler(MessageHandler(filters.VIDEO | filters.VOICE | filters.AUDIO | filters.VIDEO_NOTE, handle_file))
-    application.run_polling()
+    await application.initialize()
+    await application.start()
+    await application.updater.start_polling(drop_pending_updates=True)
+    while True:
+        await asyncio.sleep(3600)
+
+def main():
+    Thread(target=run_flask, daemon=True).start()
+    asyncio.run(start_bot())
 
 if __name__ == "__main__":
     main()
