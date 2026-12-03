@@ -1,141 +1,124 @@
+import os
 import asyncio
 import logging
-import os
-import sys
-import threading
-import time
-
+from threading import Thread
 from flask import Flask
-from telegram.error import Conflict
-from telegram.ext import (
-    Application,
-    CallbackQueryHandler,
-    CommandHandler,
-    MessageHandler,
-    filters,
-)
+from telegram import Update
+from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
+import yt_dlp
+from shazamio import Shazam
 
-from admin import admin_callback, admin_command, broadcast_command
-from config import BOT_TOKEN
-from handlers import about_command, handle_message, start_command
+logging.basicConfig(level=logging.INFO)
+TOKEN = os.environ.get("BOT_TOKEN")
 
-logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=logging.INFO,
-)
-logging.getLogger("httpx").setLevel(logging.WARNING)
-logging.getLogger("werkzeug").setLevel(logging.WARNING)
+app = Flask(__name__)
 
-logger = logging.getLogger(__name__)
-
-keepalive_app = Flask(__name__)
-
-bot_status = {"polling": False, "last_error": None}
-start_time = time.time()
-
-def format_uptime(seconds: float) -> str:
-    seconds = int(seconds)
-    days, seconds = divmod(seconds, 86400)
-    hours, seconds = divmod(seconds, 3600)
-    minutes, seconds = divmod(seconds, 60)
-    parts = []
-    if days:
-        parts.append(f"{days}d")
-    if hours or days:
-        parts.append(f"{hours}h")
-    if minutes or hours or days:
-        parts.append(f"{minutes}m")
-    parts.append(f"{seconds}s")
-    return " ".join(parts)
-
-@keepalive_app.route("/")
+@app.route('/')
 def home():
-    uptime = format_uptime(time.time() - start_time)
-    return f"All Media Downloader bot is alive. Uptime: {uptime}", 200
+    return "Bot ishlayapti!"
 
-@keepalive_app.route("/health")
-def health():
-    uptime_seconds = time.time() - start_time
-    if bot_status["polling"]:
-        return {"status": "ok", "polling": True, "uptime_seconds": int(uptime_seconds), "uptime": format_uptime(uptime_seconds)}, 200
-    return {"status": "degraded", "polling": False, "last_error": bot_status["last_error"], "uptime_seconds": int(uptime_seconds), "uptime": format_uptime(uptime_seconds)}, 200
-
-def run_keepalive_server(ready_event: threading.Event) -> None:
+def run_flask():
     port = int(os.environ.get("PORT", 8080))
+    app.run(host="0.0.0.0", port=port)
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "👋 Salom! Menga Instagram, TikTok yoki YouTube video ssilkasini (yoki tayyor video/ovoz) yuboring.\n"
+        "Men videoni yuklab, ichidagi to‘liq qo‘shiqni topib beraman! 🎵"
+    )
+
+async def process_media(update: Update, context: ContextTypes.DEFAULT_TYPE, video_path: str):
+    status_msg = await update.message.reply_text("🔍 Qo‘shiq aniqlanmoqda (Shazam)...")
+    shazam = Shazam()
     try:
-        ready_event.set()
-        keepalive_app.run(host="0.0.0.0", port=port, use_reloader=False)
-    except Exception:
-        logger.exception("Keep-alive Flask server crashed")
-        ready_event.set()
+        out = await shazam.recognize(video_path)
+        track = out.get("track")
+        if track:
+            title = track.get("title", "")
+            subtitle = track.get("subtitle", "")
+            full_name = f"{subtitle} - {title}"
+            await status_msg.edit_text(f"🎵 Topildi: **{full_name}**\n⏳ To‘liq qo‘shiq yuklanmoqda...", parse_mode="Markdown")
 
-def main() -> None:
-    if not BOT_TOKEN:
-        logger.error("BOT_TOKEN environment variable is not set. Exiting.")
-        sys.exit(1)
+            audio_file = f"song_{update.message.message_id}.mp3"
+            ydl_opts = {
+                'format': 'bestaudio/best',
+                'outtmpl': f"song_{update.message.message_id}.%(ext)s",
+                'noplaylist': True,
+                'quiet': True,
+                'postprocessors': [{
+                    'key': 'FFmpegExtractAudio',
+                    'preferredcodec': 'mp3',
+                    'preferredquality': '192',
+                }],
+            }
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.download([f"ytsearch1:{full_name} audio"])
 
-    flask_ready = threading.Event()
-    threading.Thread(
-        target=run_keepalive_server, args=(flask_ready,), daemon=True
-    ).start()
-    if not flask_ready.wait(timeout=15):
-        logger.error(
-            "Keep-alive server did not signal readiness within 15s; "
-            "continuing anyway, but Render's port check may fail."
-        )
+            if os.path.exists(audio_file):
+                with open(audio_file, 'rb') as audio:
+                    await update.message.reply_audio(audio=audio, title=title, performer=subtitle)
+                os.remove(audio_file)
+                await status_msg.delete()
+            else:
+                await status_msg.edit_text(f"🎵 Qo‘shiq nomi: **{full_name}**\n(Lekin YouTube'dan yuklashda xatolik bo‘ldi)", parse_mode="Markdown")
+        else:
+            await status_msg.edit_text("😔 Kechirasiz, Shazam bu videodagi qo‘shiqni taniy olmadi.")
+    except Exception as e:
+        logging.error(f"Shazam xatosi: {e}")
+        await status_msg.edit_text("⚠️ Qo‘shiqni aniqlashda xatolik yuz berdi.")
 
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
+async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    url = update.message.text.strip()
+    if not url.startswith("http"):
+        await update.message.reply_text("Iltimos, Instagram yoki TikTok video ssilkasini yuboring.")
+        return
 
-    application = Application.builder().token(BOT_TOKEN).build()
+    msg = await update.message.reply_text("⏳ Video yuklanmoqda...")
+    video_file = f"vid_{update.message.message_id}.mp4"
+    ydl_opts = {
+        'format': 'best[ext=mp4]/best',
+        'outtmpl': video_file,
+        'quiet': True,
+        'max_filesize': 45 * 1024 * 1024,
+    }
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.download([url])
 
-    application.add_handler(CommandHandler("start", start_command))
-    application.add_handler(CommandHandler("about", about_command))
-    application.add_handler(CommandHandler("admin", admin_command))
-    application.add_handler(CommandHandler("broadcast", broadcast_command))
-    application.add_handler(CallbackQueryHandler(admin_callback, pattern=r"^admin:"))
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+        if os.path.exists(video_file):
+            with open(video_file, 'rb') as vid:
+                await update.message.reply_video(video=vid, caption="✅ Video yuklandi!")
+            await msg.delete()
+            await process_media(update, context, video_file)
+            os.remove(video_file)
+        else:
+            await msg.edit_text("❌ Videoni yuklab bo‘lmadi (havola yopiq yoki hajmi juda katta).")
+    except Exception as e:
+        logging.error(f"Yuklash xatosi: {e}")
+        await msg.edit_text("❌ Xatolik yuz berdi. Boshqa ssilka yuborib ko‘ring.")
+        if os.path.exists(video_file):
+            os.remove(video_file)
 
-    logger.info("All Media Downloader bot starting...")
+async def handle_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    file_obj = update.message.video or update.message.voice or update.message.audio or update.message.video_note
+    if not file_obj:
+        return
+    msg = await update.message.reply_text("⏳ Fayl qabul qilindi...")
+    tg_file = await file_obj.get_file()
+    file_path = f"media_{update.message.message_id}.mp4"
+    await tg_file.download_to_drive(file_path)
+    await msg.delete()
+    await process_media(update, context, file_path)
+    if os.path.exists(file_path):
+        os.remove(file_path)
 
-    max_attempts = 5
-    for attempt in range(1, max_attempts + 1):
-        try:
-            bot_status["polling"] = True
-            application.run_polling(
-                allowed_updates=["message", "callback_query"],
-                drop_pending_updates=True,
-            )
-            break
-        except Conflict as e:
-            bot_status["polling"] = False
-            bot_status["last_error"] = str(e)
-            if attempt == max_attempts:
-                logger.error(
-                    "Another bot instance is running with the same BOT_TOKEN "
-                    "and would not yield after %d attempts. Only one instance "
-                    "can poll at a time — stop the other deployment/service "
-                    "using this token.",
-                    max_attempts,
-                )
-                logger.warning("Cooling down 60s before retrying polling loop.")
-                time.sleep(60)
-                attempt = 0
-                continue
-            wait_seconds = min(5 * attempt, 20)
-            logger.warning(
-                "Conflict: another instance is polling with this BOT_TOKEN "
-                "(attempt %d/%d). Retrying in %ds...",
-                attempt,
-                max_attempts,
-                wait_seconds,
-            )
-            time.sleep(wait_seconds)
-        except Exception as e:
-            bot_status["polling"] = False
-            bot_status["last_error"] = str(e)
-            logger.exception("run_polling() failed unexpectedly; retrying in 15s")
-            time.sleep(15)
+def main():
+    Thread(target=run_flask, daemon=True).start()
+    application = Application.builder().token(TOKEN).build()
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_link))
+    application.add_handler(MessageHandler(filters.VIDEO | filters.VOICE | filters.AUDIO | filters.VIDEO_NOTE, handle_file))
+    application.run_polling()
 
 if __name__ == "__main__":
     main()
