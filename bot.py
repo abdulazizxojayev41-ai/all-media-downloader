@@ -6,8 +6,10 @@ from flask import Flask
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
 import yt_dlp
+import static_ffmpeg
 from shazamio import Shazam
 
+static_ffmpeg.add_paths()
 logging.basicConfig(level=logging.INFO)
 TOKEN = os.environ.get("BOT_TOKEN")
 
